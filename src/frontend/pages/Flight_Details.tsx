@@ -27,7 +27,7 @@ interface FlightDetails {
   fares_cents: Record<Tier, number>;
   seats: Seat[];
   my_bookings: MyBooking[];
-
+  plane_id: number;
   // Plane seating configuration
   seat_layout: number[];
   total_columns: number;
@@ -94,10 +94,34 @@ export default function Flight_Details() {
   const [cancelPassword, setCancelPassword] = useState("");
   const [cancelError, setCancelError] = useState("");
   const [cancelling, setCancelling] = useState(false);
-  // FLT-2: result of a successful flight cancellation, shown in the modal
   const [cancelResult, setCancelResult] = useState<
     { bookings_refunded: number; total_refunded_cents: number } | null
   >(null);
+  const [showEditModal, setShowEditModal] = useState(false);
+  const [editDeparture, setEditDeparture] = useState("");
+  const [editDuration, setEditDuration] = useState("");
+  const [editPlaneId, setEditPlaneId] = useState("");
+  const [planes, setPlanes] = useState<{ id: number; model: string }[]>([]);
+  const [editError, setEditError] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  useEffect(() => {
+  async function loadPlanes() {
+    const token = localStorage.getItem("token");
+
+    const response = await fetch("http://localhost:8000/planes", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (response.ok) {
+      setPlanes(await response.json());
+    }
+  }
+
+  if (employeeId !== null) {
+    loadPlanes();
+  }
+}, [employeeId]);
 
 useEffect(() => {
   
@@ -242,6 +266,60 @@ const seatGroups = useMemo(() => {
     localStorage.setItem("admin", "false")
     navigate("/login");
   }
+
+  async function handleSaveFlight(e: React.FormEvent<HTMLFormElement>) {
+  e.preventDefault();
+
+  const token = localStorage.getItem("token");
+  if (!token || !flight) return;
+
+  setSavingEdit(true);
+  setEditError("");
+
+  try {
+    const response = await fetch(
+      `http://localhost:8000/employees/flights/${flight.id}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          plane_id: Number(editPlaneId),
+          depart_at: editDeparture,
+          duration_minutes: Number(editDuration),
+        }),
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      setEditError(data.detail || "Unable to update flight.");
+      return;
+    }
+
+    setFlight((previous) =>
+      previous
+        ? {
+            ...previous,
+            depart_at: data.depart_at,
+            arrive_at: data.arrive_at,
+          }
+        : previous
+    );
+
+    setShowEditModal(false);
+    window.location.reload();
+  } catch (error) {
+    console.error(error);
+    setEditError("Unable to update flight.");
+  } finally {
+    setSavingEdit(false);
+  }
+}
+
   function handleSeatToggle(seatId: number) {
   setSelectedSeatIds((prev) =>
     prev.includes(seatId)
@@ -345,7 +423,7 @@ async function handleConfirmCancellation(e: React.FormEvent<HTMLFormElement>) {
             }}
             className="hover:text-[#5C339E]"
             >
-            Admin Mode
+            Employee View
             </button>}
 
             {employeeId!=null && admin==true && <button
@@ -356,7 +434,7 @@ async function handleConfirmCancellation(e: React.FormEvent<HTMLFormElement>) {
             }}
             className="hover:text-[#5C339E]"
             >
-            Exit Admin Mode
+            Exit Employee View
             </button>}
           <button type="button" onClick={handleLogout} className="hover:text-[#5C339E]">
             Log out
@@ -514,6 +592,28 @@ async function handleConfirmCancellation(e: React.FormEvent<HTMLFormElement>) {
                     Cancel Flight
                   </button>
                 )}
+                {employeeId !== null && admin && flight.status === "scheduled" && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditDeparture(flight.depart_at.slice(0, 16));
+                    setEditDuration(
+                      String(
+                        Math.round(
+                          (new Date(flight.arrive_at).getTime() -
+                            new Date(flight.depart_at).getTime()) / 60000
+                        )
+                      )
+                    );
+                    setEditPlaneId(String(flight.plane_id ?? ""));
+                    setEditError("");
+                    setShowEditModal(true);
+                  }}
+                  className="rounded bg-[#5C339E] px-3.5 py-2 text-xs font-bold text-white"
+                >
+                  Edit Flight
+                </button>
+              )}
               </div>
 
               {/* RIGHT: visual seat map */}
@@ -655,6 +755,76 @@ async function handleConfirmCancellation(e: React.FormEvent<HTMLFormElement>) {
           </>
         )}
       </div>
+      {showEditModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form
+            onSubmit={handleSaveFlight}
+            className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl"
+          >
+            <h2 className="mb-4 text-lg font-bold">Edit Scheduled Flight</h2>
+
+            <label className="mb-3 flex flex-col gap-1 text-xs font-bold">
+              Departure date and time
+              <input
+                type="datetime-local"
+                required
+                value={editDeparture}
+                onChange={(e) => setEditDeparture(e.target.value)}
+                className="rounded border p-2"
+              />
+            </label>
+
+            <label className="mb-3 flex flex-col gap-1 text-xs font-bold">
+              Duration (minutes)
+              <input
+                type="number"
+                min="1"
+                max="1440"
+                required
+                value={editDuration}
+                onChange={(e) => setEditDuration(e.target.value)}
+                className="rounded border p-2"
+              />
+            </label>
+
+            <label className="mb-3 flex flex-col gap-1 text-xs font-bold">
+              Aircraft
+              <select
+                value={editPlaneId}
+                onChange={(e) => setEditPlaneId(e.target.value)}
+                className="rounded border p-2"
+                required
+              >
+                {planes.map((plane) => (
+                  <option key={plane.id} value={plane.id}>
+                    {plane.model}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {editError && <p className="mb-3 text-xs text-red-600">{editError}</p>}
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowEditModal(false)}
+                className="rounded border px-3 py-2 text-xs"
+              >
+                Cancel
+              </button>
+
+              <button
+                type="submit"
+                disabled={savingEdit}
+                className="rounded bg-[#5C339E] px-3 py-2 text-xs font-bold text-white"
+              >
+                {savingEdit ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {showCancelModal && (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
         <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl">

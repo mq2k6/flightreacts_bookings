@@ -9,6 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@stripe/react-stripe-js": "^7.1.0",
+    "@stripe/stripe-js": "^10.4.0",
     "@supabase/supabase-js": "^2.118.0",
     "@tailwindcss/cli": "^4.3.3",
     "react": "^19.1.0",

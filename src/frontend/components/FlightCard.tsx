@@ -14,6 +14,7 @@ export interface Flight {
   to_code: string;
   depart_at: string;
   arrive_at: string;
+  flight_status: string;
   // upcoming only
   seat_no?: string;
   tier?: string;
@@ -97,7 +98,9 @@ if (seats.length > 0) {
   }
 
   const flightId = flight.flight_id ?? flight.id;
-
+  if (type === "upcoming" && flight.flight_status?.toLowerCase() === "cancelled") {
+    return null;
+}
   return (
     <div className="flex items-center justify-between gap-3 w-full rounded-lg border border-[#D1C7EB] bg-white px-4 py-3">
       <div className="flex flex-col gap-1 min-w-0">

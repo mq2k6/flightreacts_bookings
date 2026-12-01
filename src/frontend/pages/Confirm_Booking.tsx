@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { getUserId } from "../utils/auth";
+import { loadStripe } from "@stripe/stripe-js";
+import { Elements } from "@stripe/react-stripe-js";
+import StripeCheckout from "../components/StripeCheckout";
 
 type Tier = "premium" | "standard" | "economy";
 
@@ -29,25 +32,23 @@ interface Traveler {
   bag: boolean;
 }
 
+const stripePromise = loadStripe(
+  import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY
+);
+
 const TAX_PERCENT = 13; // must match BOOKING_TAX_PERCENT in main.py
-const BAG_PRICE = 1500; // cents, matches BOOKING_BAG_CENTS in main.py
+const BAG_PRICE = 15; // cents, matches BOOKING_BAG_CENTS in main.py
 
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 const money = (cents: number) =>
-  cents % 100 === 0 ? `$${cents / 100}` : `$${(cents / 100).toFixed(2)}`;
+  cents % 100 === 0 ? `$${cents }` : `$${(cents ).toFixed(2)}`;
 
 // Integer math so the frontend and backend always round the same way
 const taxFor = (fareCents: number) =>
   Math.floor((fareCents * TAX_PERCENT + 50) / 100);
 
-const formatCardNumber = (v: string) =>
-  v.replace(/\D/g, "").slice(0, 19).replace(/(.{4})/g, "$1 ").trim();
 
-const formatExp = (v: string) => {
-  const d = v.replace(/\D/g, "").slice(0, 4);
-  return d.length > 2 ? `${d.slice(0, 2)}/${d.slice(2)}` : d;
-};
 
 function formatDate(iso: string, tz: string) {
   return new Date(iso).toLocaleDateString("en-US", {
@@ -80,8 +81,8 @@ export default function Confirm_Booking() {
   const [submitError, setSubmitError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [travelers, setTravelers] = useState<Record<string, Traveler>>({});
-  const [card, setCard] = useState({ number: "", exp: "", cvc: "" });
-
+  const [clientSecret, setClientSecret] = useState("");
+  const [paymentIntentId, setPaymentIntentId] = useState("");
   const requestedSeatNos = useMemo(
     () => (searchParams.get("seats") ?? "").split(",").filter(Boolean),
     [searchParams]
@@ -172,50 +173,130 @@ export default function Confirm_Booking() {
   function handleAccount(id: string) {
   navigate(`/account/${id}`);
 }
-  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (!flight || selectedSeats.length === 0 || someUnavailable) return;
+  // async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+  //   e.preventDefault();
+  //   if (!flight || selectedSeats.length === 0 || someUnavailable) return;
 
-    const token = localStorage.getItem("token");
-    if (!token) {
-      navigate("/login");
+  //   const token = localStorage.getItem("token");
+  //   if (!token) {
+  //     navigate("/login");
+  //     return;
+  //   }
+
+  //   setSubmitting(true);
+  //   setSubmitError("");
+
+  //   try {
+  //     // Step 1: the mock "processor" charges the card and returns a token
+  //     const payRes = await fetch("http://localhost:8000/payments/mock-charge", {
+  //       method: "POST",
+  //       headers: {
+  //         "Content-Type": "application/json",
+  //         Authorization: `Bearer ${token}`,
+  //       },
+  //       body: JSON.stringify({
+  //         card_number: card.number,
+  //         exp: card.exp,
+  //         cvc: card.cvc,
+  //       }),
+  //     });
+
+  //     // Fake processing delay so it feels real
+  //     await new Promise((r) => setTimeout(r, 1200));
+
+  //     if (payRes.status === 401) {
+  //       handleLogout();
+  //       return;
+  //     }
+  //     if (!payRes.ok) {
+  //       const body = await payRes.json().catch(() => null);
+  //       setSubmitError(typeof body?.detail === "string" ? body.detail : "Payment failed.");
+  //       return;
+  //     }
+  //     const { payment_token } = await payRes.json();
+
+  //     // Step 2: create the booking using the payment token (never the card)
+  //     const response = await fetch("http://localhost:8000/bookings", {
+  //       method: "POST",
+  //       headers: {
+  //         "Content-Type": "application/json",
+  //         Authorization: `Bearer ${token}`,
+  //       },
+  //       body: JSON.stringify({
+  //         flight_id: flight.id,
+  //         payment_token,
+  //         travelers: selectedSeats.map((seat) => {
+  //           const t = getTraveler(seat.seat_no);
+  //           return {
+  //             seat_no: seat.seat_no,
+  //             full_name: t.full_name.trim(),
+  //             passport_no: t.passport_no.trim(),
+  //             checked_bags: t.bag ? 1 : 0,
+  //           };
+  //         }),
+  //       }),
+  //     });
+
+  //     if (response.status === 401) {
+  //       handleLogout();
+  //       return;
+  //     }
+
+  //     if (!response.ok) {
+  //       const body = await response.json().catch(() => null);
+  //       setSubmitError(
+  //         typeof body?.detail === "string"
+  //           ? body.detail
+  //           : "Unable to complete your booking. Please try again."
+  //       );
+  //       return;
+  //     }
+
+  //     const userId = getUserId();
+  //       if (userId === null) {
+  //       navigate("/home");
+  //       return;
+  //       }
+  //       handleAccount(String(userId));
+  //   } catch (err) {
+  //     console.error("Error creating booking:", err);
+  //     setSubmitError("Unable to complete your booking. Please try again.");
+  //   } finally {
+  //     setSubmitting(false);
+  //   }
+  // }
+
+  async function preparePayment() {
+  if (!flight || selectedSeats.length === 0 || someUnavailable || submitting) {
+    return;
+  }
+
+  // Validate traveler details before creating a payment.
+  for (const seat of selectedSeats) {
+    const traveler = getTraveler(seat.seat_no);
+
+    if (!traveler.full_name.trim() || !traveler.passport_no.trim()) {
+      setSubmitError(
+        `Please enter the full name and passport number for seat ${seat.seat_no}.`
+      );
       return;
     }
+  }
 
-    setSubmitting(true);
-    setSubmitError("");
+  const token = localStorage.getItem("token");
 
-    try {
-      // Step 1: the mock "processor" charges the card and returns a token
-      const payRes = await fetch("http://localhost:8000/payments/mock-charge", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          card_number: card.number,
-          exp: card.exp,
-          cvc: card.cvc,
-        }),
-      });
+  if (!token) {
+    navigate("/login");
+    return;
+  }
 
-      // Fake processing delay so it feels real
-      await new Promise((r) => setTimeout(r, 1200));
+  setSubmitting(true);
+  setSubmitError("");
 
-      if (payRes.status === 401) {
-        handleLogout();
-        return;
-      }
-      if (!payRes.ok) {
-        const body = await payRes.json().catch(() => null);
-        setSubmitError(typeof body?.detail === "string" ? body.detail : "Payment failed.");
-        return;
-      }
-      const { payment_token } = await payRes.json();
-
-      // Step 2: create the booking using the payment token (never the card)
-      const response = await fetch("http://localhost:8000/bookings", {
+  try {
+    const response = await fetch(
+      "http://localhost:8000/payments/create-intent",
+      {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -223,48 +304,106 @@ export default function Confirm_Booking() {
         },
         body: JSON.stringify({
           flight_id: flight.id,
-          payment_token,
           travelers: selectedSeats.map((seat) => {
-            const t = getTraveler(seat.seat_no);
+            const traveler = getTraveler(seat.seat_no);
+
             return {
               seat_no: seat.seat_no,
-              full_name: t.full_name.trim(),
-              passport_no: t.passport_no.trim(),
-              checked_bags: t.bag ? 1 : 0,
+              full_name: traveler.full_name.trim(),
+              passport_no: traveler.passport_no.trim(),
+              checked_bags: traveler.bag ? 1 : 0,
             };
           }),
         }),
-      });
-
-      if (response.status === 401) {
-        handleLogout();
-        return;
       }
+    );
 
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        setSubmitError(
-          typeof body?.detail === "string"
-            ? body.detail
-            : "Unable to complete your booking. Please try again."
-        );
-        return;
-      }
+    const data = await response.json();
 
-      const userId = getUserId();
-        if (userId === null) {
-        navigate("/home");
-        return;
-        }
-        handleAccount(String(userId));
-    } catch (err) {
-      console.error("Error creating booking:", err);
-      setSubmitError("Unable to complete your booking. Please try again.");
-    } finally {
-      setSubmitting(false);
+    if (response.status === 401) {
+      handleLogout();
+      return;
     }
+
+    if (!response.ok) {
+      throw new Error(data.detail || "Unable to initialize payment.");
+    }
+
+    if (!data.client_secret || !data.payment_intent_id) {
+      throw new Error("The payment provider returned an invalid response.");
+    }
+
+    setPaymentIntentId(data.payment_intent_id);
+    setClientSecret(data.client_secret);
+  } catch (error) {
+    setSubmitError(
+      error instanceof Error ? error.message : "Payment setup failed."
+    );
+  } finally {
+    setSubmitting(false);
+  }
+}
+  async function finishBooking() {
+  const token = localStorage.getItem("token");
+
+  if (!token || !flight || !paymentIntentId) {
+    navigate("/login");
+    return;
   }
 
+  setSubmitting(true);
+  setSubmitError("");
+
+  try {
+    const response = await fetch("http://localhost:8000/bookings", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        flight_id: flight.id,
+        payment_intent_id: paymentIntentId,
+        travelers: selectedSeats.map((seat) => {
+          const traveler = getTraveler(seat.seat_no);
+
+          return {
+            seat_no: seat.seat_no,
+            full_name: traveler.full_name.trim(),
+            passport_no: traveler.passport_no.trim(),
+            checked_bags: traveler.bag ? 1 : 0,
+          };
+        }),
+      }),
+    });
+
+    const data = await response.json();
+
+    if (response.status === 401) {
+      handleLogout();
+      return;
+    }
+
+    if (!response.ok) {
+      throw new Error(data.detail || "Unable to create booking.");
+    }
+
+    const accountId = getUserId();
+
+    if (accountId === null) {
+      navigate("/home");
+      return;
+    }
+
+    navigate(`/account/${accountId}`);
+  } catch (error) {
+    setSubmitError(
+      error instanceof Error ? error.message : "Unable to complete your booking."
+    );
+  } finally {
+    setSubmitting(false);
+  }
+}
   const seatLabel =
     selectedSeats.length === 1
       ? `Seat ${selectedSeats[0].seat_no} (${capitalize(selectedSeats[0].tier)})`
@@ -313,8 +452,8 @@ export default function Confirm_Booking() {
             </Link>
           </>
         ) : (
-          <form onSubmit={handleSubmit} className="flex flex-col items-start gap-3 w-full">
-            <h1 className="text-[#2E2E2E] font-inter text-lg font-bold">Review &amp; pay</h1>
+          <div className="flex flex-col items-start gap-3 w-full">
+              <h1 className="text-[#2E2E2E] font-inter text-lg font-bold">Review &amp; pay</h1>
 
             <p className="text-[#2E2E2E] font-inter text-[11px]">
               Flight {flight.flight_no} · {flight.from_code} → {flight.to_code}
@@ -405,63 +544,45 @@ export default function Confirm_Booking() {
               before departure.
             </p>
 
-            {/* Payment (mock processor) */}
-            <div className="flex flex-col items-start gap-1 w-full">
-              <span className="text-[#737373] font-inter text-[10px]">Payment</span>
-              <div className="flex flex-wrap gap-2 w-full">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  required
-                  placeholder="Card number"
-                  value={card.number}
-                  onChange={(e) => setCard({ ...card, number: formatCardNumber(e.target.value) })}
-                  className={`${inputClass} flex-[2] min-w-[200px]`}
-                />
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  required
-                  placeholder="MM/YY"
-                  value={card.exp}
-                  onChange={(e) => setCard({ ...card, exp: formatExp(e.target.value) })}
-                  className={`${inputClass} w-20`}
-                />
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  required
-                  placeholder="CVC"
-                  maxLength={4}
-                  value={card.cvc}
-                  onChange={(e) => setCard({ ...card, cvc: e.target.value.replace(/\D/g, "") })}
-                  className={`${inputClass} w-16`}
-                />
+            {/* Stripe payment */}
+            <div className="flex flex-col items-start gap-2 w-full">
+              <span className="text-[#737373] font-inter text-[10px]">
+                Payment
+              </span>
+
+              {!clientSecret ? (
                 <button
-                  type="submit"
+                  type="button"
+                  onClick={preparePayment}
                   disabled={submitting}
                   className="cursor-pointer flex py-[7px] px-3.5 justify-center items-center rounded bg-[#5C339E] text-white font-inter text-[11px] font-bold hover:bg-[#48277D] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {submitting ? "Processing..." : `Confirm & pay ${money(grandTotal)}`}
+                  {submitting
+                    ? "Preparing payment..."
+                    : `Continue to payment · ${money(grandTotal)}`}
                 </button>
-              </div>
+              ) : (
+                <div className="w-full">
+                  <Elements
+                    stripe={stripePromise}
+                    options={{ clientSecret }}
+                  >
+                    <StripeCheckout onSuccess={finishBooking} />
+                  </Elements>
+                </div>
+              )}
+
               <p className="text-[#737373] font-inter text-[10px]">
-                Demo only. Use 4242 4242 4242 4242 with any future date and CVC. Use
-                4000 0000 0000 0002 to test a decline.
+                Test mode: Use 4242 4242 4242 4242 with any future expiry date and CVC.
               </p>
             </div>
-
-            {submitError && (
-              <p className="text-[#B3261E] font-inter text-[11px]">{submitError}</p>
-            )}
-
             <Link
               to={`/flight-details/${id}`}
               className="text-[#804DD9] font-inter text-[10px] font-bold hover:underline"
             >
               ← Change seats
             </Link>
-          </form>
+          </div>
         )}
       </div>
     </div>

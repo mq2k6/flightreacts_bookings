@@ -21,8 +21,9 @@ from sqlalchemy.exc import IntegrityError
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
-
-
+import smtplib
+from email.message import EmailMessage
+import stripe
 # ==============================================================
 # FILE LAYOUT
 # ==============================================================
@@ -49,6 +50,11 @@ app = FastAPI()
 FLIGHTS = []
 DATABASE_URL = os.getenv("DATABASE_URL")
 JWT_SECRET = os.getenv("JWT_SECRET")
+
+stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
+
+if not stripe.api_key:
+    raise ValueError("STRIPE_SECRET_KEY was not found in .env")
 
 if not DATABASE_URL:
     raise ValueError("DATABASE_URL was not found in .env")
@@ -381,7 +387,7 @@ def query_flights(extra: str = "", having: str = "", **params):
 UPCOMING_SQL = """
 SELECT ps.id AS booking_id, ps.booking_ref, ps.traveler_name,
        ps.total_cents, ps.checked_bags, ps.checked_in_at,
-       s.seat_no, s.tier,
+       s.seat_no, s.tier, 
        f.id AS flight_id, f.flight_no, f.status AS flight_status,
        f.depart_at, f.arrive_at,
        o.city AS from_city, f.origin      AS from_code,
@@ -530,9 +536,43 @@ def search_flights(
 
     return query_flights(extra="\n  ".join(where), having=having, **params)
 
+@app.get("/flights/round-trip-search")
+def search_round_trip(
+    from_code: Annotated[str, Query(alias="from")],
+    to: str,
+    departure_date: date,
+    return_date: date,
+    user_id: int = Depends(get_current_user_id),
+):
+    if return_date <= departure_date:
+        raise HTTPException(
+            status_code=400,
+            detail="Return date must be after departure date"
+        )
+
+    outbound = search_flights(
+        from_code=from_code,
+        to=to,
+        departure_date=departure_date,
+        flex_days=0,
+        user_id=user_id,
+    )
+
+    inbound = search_flights(
+        from_code=to,
+        to=from_code,
+        departure_date=return_date,
+        flex_days=0,
+        user_id=user_id,
+    )
+
+    return {
+        "outbound": outbound,
+        "return": inbound,
+    }
 
 FLIGHT_DETAIL_SQL = """
-SELECT f.id, f.flight_no, f.status, f.depart_at, f.arrive_at,
+SELECT f.id, f.flight_no, f.status, f.plane_id, f.depart_at, f.arrive_at,
        f.premium_fare_cents, f.standard_fare_cents, f.economy_fare_cents,
        o.code AS from_code, o.city AS from_city, o.name AS from_airport, o.timezone AS from_tz,
        d.code AS to_code, d.city AS to_city, d.name AS to_airport, d.timezone AS to_tz,
@@ -597,7 +637,8 @@ def get_flight(flight_id: int, user_id: int | None = Depends(get_optional_user_i
         "depart_at": f["depart_at"],
         "arrive_at": f["arrive_at"],
         "duration_minutes": int((f["arrive_at"] - f["depart_at"]).total_seconds() // 60),
-        "plane": {"model": f["plane_model"], "total_seats": f["total_seats"]},
+        "plane_id": f["plane_id"],
+        "plane": {"plane_id": f["plane_id"], "model": f["plane_model"], "total_seats": f["total_seats"]},
         "seat_layout": f["seat_layout"],
         "total_columns": f["total_columns"],
         "fares_cents": {
@@ -718,22 +759,115 @@ def calculate_fares(plane_id: int, depart_at: datetime, arrive_at: datetime):
 # ==============================================================
 # 6. PAYMENTS (mock processor)
 # ==============================================================
+class TravelerIn(BaseModel):
+    seat_no: str = Field(min_length=1, max_length=3)
+    return_seat_no: str | None = Field(default=None, max_length=3)
+    full_name: str = Field(min_length=1, max_length=150)
+    passport_no: str = Field(min_length=1, max_length=40)
+    checked_bags: int = Field(default=0, ge=0, le=1)
 
+class PaymentIntentRequest(BaseModel):
+    flight_id: int
+    return_flight_id: int | None = None
+    travelers: list[TravelerIn] = Field(min_length=1, max_length=9)
+
+
+@app.post("/payments/create-intent")
+def create_payment_intent(
+    req: PaymentIntentRequest,
+    user_id: int = Depends(get_current_user_id),
+):
+    if req.return_flight_id == req.flight_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Outbound and return flights must be different"
+        )
+
+    if req.return_flight_id and any(
+        not traveler.return_seat_no for traveler in req.travelers
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Every traveler must select a return seat"
+        )
+
+    try:
+        with engine.begin() as conn:
+            _, _, outbound_total = calculate_leg_total(
+                conn,
+                req.flight_id,
+                req.travelers,
+            )
+
+            return_total = 0
+
+            if req.return_flight_id:
+                return_travelers = [
+                    traveler.model_copy(
+                        update={"seat_no": traveler.return_seat_no}
+                    )
+                    for traveler in req.travelers
+                ]
+
+                _, _, return_total = calculate_leg_total(
+                    conn,
+                    req.return_flight_id,
+                    return_travelers,
+                )
+
+                times = conn.execute(
+                    text("""
+                        SELECT
+                            (SELECT arrive_at FROM flight WHERE id = :outbound)
+                                AS outbound_arrival,
+                            (SELECT depart_at FROM flight WHERE id = :inbound)
+                                AS return_departure
+                    """),
+                    {
+                        "outbound": req.flight_id,
+                        "inbound": req.return_flight_id,
+                    },
+                ).mappings().first()
+
+                if times["return_departure"] <= times["outbound_arrival"]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Return flight must depart after outbound arrival"
+                    )
+
+        total = outbound_total + return_total
+
+        intent = stripe.PaymentIntent.create(
+            amount=total*100,
+            currency="cad",
+            automatic_payment_methods={"enabled": True},
+            metadata={
+                "passenger_id": str(user_id),
+                "flight_id": str(req.flight_id),
+                "return_flight_id": (
+                    str(req.return_flight_id)
+                    if req.return_flight_id else ""
+                ),
+                "total_cents": str(total*100),
+            },
+        )
+
+        return {
+            "client_secret": intent.client_secret,
+            "payment_intent_id": intent.id,
+            "total_cents": total,
+        }
+
+    except stripe.StripeError as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Payment provider error: {str(error)}"
+        )
+    
 # ---------- Mock payment processor ----------
 
 PAYMENT_SECRET = JWT_SECRET + "-payments"  # separate key so payment tokens can't be used to log in
 
-
-TEST_CARDS = {
-    "4000000000000002": "Your card was declined.",
-    "4000000000009995": "Insufficient funds.",
-}
-
-
-class MockChargeRequest(BaseModel):
-    card_number: str
-    exp: str   # "MM/YY"
-    cvc: str
 
 
 def luhn_ok(number: str) -> bool:
@@ -758,41 +892,6 @@ def card_brand(number: str) -> str:
     return "Card"
 
 
-@app.post("/payments/mock-charge")
-def mock_charge(req: MockChargeRequest, user_id: int = Depends(get_current_user_id)):
-    number = re.sub(r"\D", "", req.card_number)
-    if not (13 <= len(number) <= 19) or not luhn_ok(number):
-        raise HTTPException(status_code=400, detail="Invalid card number")
-
-    m = re.fullmatch(r"(\d{2})/(\d{2})", req.exp.strip())
-    if not m:
-        raise HTTPException(status_code=400, detail="Expiry must be MM/YY")
-    month, year = int(m.group(1)), 2000 + int(m.group(2))
-    now = datetime.now(timezone.utc)
-    if not 1 <= month <= 12 or (year, month) < (now.year, now.month):
-        raise HTTPException(status_code=400, detail="Card has expired")
-
-    if not re.fullmatch(r"\d{3,4}", req.cvc):
-        raise HTTPException(status_code=400, detail="Invalid security code")
-
-    if number in TEST_CARDS:
-        raise HTTPException(status_code=402, detail=TEST_CARDS[number])
-
-    payment_id = "pay_" + secrets.token_hex(12)   # fits payment_ref VARCHAR(64)
-    token = jwt.encode(
-        {
-            "jti": payment_id,
-            "payer_id": user_id,
-            "brand": card_brand(number),
-            "last4": number[-4:],
-            "exp": now + timedelta(minutes=10),
-        },
-        PAYMENT_SECRET,
-        algorithm=JWT_ALGORITHM,
-    )
-    return {"payment_token": token, "brand": card_brand(number), "last4": number[-4:]}
-
-
 def verify_payment_token(token: str, user_id: int) -> dict:
     try:
         payload = jwt.decode(token, PAYMENT_SECRET, algorithms=[JWT_ALGORITHM])
@@ -810,122 +909,346 @@ def verify_payment_token(token: str, user_id: int) -> dict:
 # ---------- Bookings ----------
 
 BOOKING_TAX_PERCENT = 13
-BOOKING_BAG_CENTS = 1500
-
-
-class TravelerIn(BaseModel):
-    seat_no: str = Field(min_length=1, max_length=3)
-    full_name: str = Field(min_length=1, max_length=150)
-    passport_no: str = Field(min_length=1, max_length=40)   # validated, not stored (no column)
-    checked_bags: int = Field(default=0, ge=0, le=1)
-
+BOOKING_BAG_CENTS = 15
 
 class BookingRequest(BaseModel):
     flight_id: int
-    payment_token: str
+    return_flight_id: int | None = None
+    payment_intent_id: str = Field(min_length=1)
     travelers: list[TravelerIn] = Field(min_length=1, max_length=9)
-
 
 def new_booking_ref() -> str:
     alphabet = string.ascii_uppercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(6))
 
+def calculate_leg_total(conn, flight_id: int, travelers: list[TravelerIn]):
+    flight = conn.execute(
+        text("""
+            SELECT id, plane_id,
+                   premium_fare_cents,
+                   standard_fare_cents,
+                   economy_fare_cents
+            FROM flight
+            WHERE id = :id
+              AND status = 'scheduled'
+              AND depart_at > now()
+            FOR UPDATE
+        """),
+        {"id": flight_id},
+    ).mappings().first()
 
-@app.post("/bookings")
-def create_booking(req: BookingRequest, user_id: int = Depends(get_current_user_id)):
-    payment = verify_payment_token(req.payment_token, user_id)
-    payment_ref = payment["jti"]
-
-    seat_nos = [t.seat_no for t in req.travelers]
-    if len(set(seat_nos)) != len(seat_nos):
-        raise HTTPException(status_code=400, detail="Duplicate seats in request")
-
-    created = []
-    try:
-        with engine.begin() as conn:  # commits on success, rolls back on any exception
-            # Lock the flight row so concurrent bookings run one at a time
-            flight = conn.execute(
-                text("""
-                    SELECT id, plane_id,
-                           premium_fare_cents, standard_fare_cents, economy_fare_cents
-                    FROM flight
-                    WHERE id = :id AND status = 'scheduled' AND depart_at >= now()
-                    FOR UPDATE
-                """),
-                {"id": req.flight_id},
-            ).mappings().first()
-            if not flight:
-                raise HTTPException(status_code=404, detail="Flight is not available for booking")
-
-            # One payment can only be used for one booking
-            reused = conn.execute(
-                text("SELECT 1 FROM passenger_seat WHERE payment_ref = :p"),
-                {"p": payment_ref},
-            ).first()
-            if reused:
-                raise HTTPException(status_code=402, detail="This payment was already used")
-
-            fares = {
-                "premium": flight["premium_fare_cents"],
-                "standard": flight["standard_fare_cents"],
-                "economy": flight["economy_fare_cents"],
-            }
-
-            for t in req.travelers:
-                seat = conn.execute(
-                    text("SELECT id, tier FROM seat WHERE plane_id = :plane AND seat_no = :no"),
-                    {"plane": flight["plane_id"], "no": t.seat_no},
-                ).mappings().first()
-                if not seat:
-                    raise HTTPException(status_code=400, detail=f"Seat {t.seat_no} does not exist")
-
-                taken = conn.execute(
-                    text("""
-                        SELECT 1 FROM passenger_seat
-                        WHERE flight_id = :f AND seat_id = :s AND status = 'confirmed'
-                    """),
-                    {"f": req.flight_id, "s": seat["id"]},
-                ).first()
-                if taken:
-                    raise HTTPException(status_code=409, detail=f"Seat {t.seat_no} was just taken")
-
-                # Prices always come from the database, never from the browser
-                fare = fares[seat["tier"]]
-                tax = (fare * BOOKING_TAX_PERCENT + 50) 
-                bag_fees = t.checked_bags * BOOKING_BAG_CENTS
-                total = fare + tax + bag_fees
-                ref = new_booking_ref()
-
-                conn.execute(
-                    text("""
-                        INSERT INTO passenger_seat
-                            (booking_ref, passenger_id, flight_id, seat_id, traveler_name,
-                             base_fare_cents, taxes_cents, fees_cents,
-                             checked_bags, bag_fees_cents, total_cents,
-                             payment_ref, status)
-                        VALUES
-                            (:ref, :pid, :fid, :sid, :name,
-                             :base, :tax, 0,
-                             :bags, :bag_fees, :total,
-                             :pay, 'confirmed')
-                    """),
-                    {
-                        "ref": ref, "pid": user_id, "fid": req.flight_id, "sid": seat["id"],
-                        "name": t.full_name.strip(),
-                        "base": fare, "tax": tax,
-                        "bags": t.checked_bags, "bag_fees": bag_fees,
-                        "total": total, "pay": payment_ref,
-                    },
-                )
-                created.append(
-                    {"booking_ref": ref, "seat_no": t.seat_no, "total_cents": total}
-                )
-    except IntegrityError:
+    if not flight:
         raise HTTPException(
-            status_code=409, detail="Those seats were just taken. Please pick again."
+            status_code=404,
+            detail=f"Flight {flight_id} is unavailable"
         )
 
-    return {"message": "Booking confirmed", "bookings": created}
+    fares = {
+        "premium": flight["premium_fare_cents"],
+        "standard": flight["standard_fare_cents"],
+        "economy": flight["economy_fare_cents"],
+    }
+
+    total = 0
+    selected_seats = []
+
+    for traveler in travelers:
+        seat = conn.execute(
+            text("""
+                SELECT id, tier
+                FROM seat
+                WHERE plane_id = :plane_id
+                  AND seat_no = :seat_no
+            """),
+            {
+                "plane_id": flight["plane_id"],
+                "seat_no": traveler.seat_no,
+            },
+        ).mappings().first()
+
+        if not seat:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Seat {traveler.seat_no} does not exist"
+            )
+
+        taken = conn.execute(
+            text("""
+                SELECT 1
+                FROM passenger_seat
+                WHERE flight_id = :flight_id
+                  AND seat_id = :seat_id
+                  AND status = 'confirmed'
+            """),
+            {
+                "flight_id": flight_id,
+                "seat_id": seat["id"],
+            },
+        ).first()
+
+        if taken:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Seat {traveler.seat_no} is no longer available"
+            )
+
+        fare = fares[seat["tier"]]
+        tax = (fare * BOOKING_TAX_PERCENT + 50) // 100
+        bag_fee = traveler.checked_bags * BOOKING_BAG_CENTS
+        total += fare + tax + bag_fee
+
+        selected_seats.append({
+            "seat_id": seat["id"],
+            "seat_no": traveler.seat_no,
+            "fare": fare,
+            "tax": tax,
+            "bag_fee": bag_fee,
+            "total": fare + tax + bag_fee,
+            "traveler": traveler,
+        })
+
+    return flight, selected_seats, total
+
+@app.post("/bookings")
+def create_booking(
+    req: BookingRequest,
+    user_id: int = Depends(get_current_user_id),
+):
+    if req.return_flight_id == req.flight_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Outbound and return flights must be different"
+        )
+
+    if req.return_flight_id and any(
+        not traveler.return_seat_no for traveler in req.travelers
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Every traveler must select a return seat"
+        )
+
+    # Retrieve and verify the Stripe payment before creating bookings.
+    try:
+        payment = stripe.PaymentIntent.retrieve(req.payment_intent_id)
+        print("PAYMENT INTENT ID:", payment.id)
+        print("PAYMENT STATUS:", payment.status)
+        print("PAYMENT AMOUNT:", payment.amount)
+        print("PAYMENT RECEIVED:", payment.amount_received)
+        print("PAYMENT METADATA:", payment.metadata.to_dict())
+        print("REQUEST FLIGHT ID:", req.flight_id)
+        print("REQUEST RETURN FLIGHT ID:", req.return_flight_id)
+        print("REQUEST PAYMENT ID:", req.payment_intent_id)
+        print("USER ID:", user_id)
+        payment_metadata = payment.metadata.to_dict()
+    except stripe.StripeError:
+        raise HTTPException(
+            status_code=402,
+            detail="Unable to verify payment with Stripe"
+        )
+
+    if payment.status != "succeeded":
+        raise HTTPException(
+            status_code=402,
+            detail="Payment has not been completed"
+        )
+
+    if str(payment_metadata.get("passenger_id")) != str(user_id):
+        raise HTTPException(
+            status_code=402,
+            detail="Payment does not belong to this account"
+        )
+
+    if payment_metadata.get("flight_id") != str(req.flight_id):
+        raise HTTPException(
+            status_code=402,
+            detail="Payment does not match the selected outbound flight"
+        )
+
+    expected_return = (
+        str(req.return_flight_id)
+        if req.return_flight_id else ""
+    )
+
+    if payment_metadata.get("return_flight_id", "") != expected_return:
+        raise HTTPException(
+            status_code=402,
+            detail="Payment does not match the selected return flight"
+        )
+
+    # Use the Stripe PaymentIntent ID as the payment reference.
+    payment_ref = payment.id
+
+    created = []
+
+    try:
+        with engine.begin() as conn:
+
+            # Calculate outbound flight pricing and validate seats.
+            outbound_flight, outbound_seats, outbound_total = (
+                calculate_leg_total(
+                    conn,
+                    req.flight_id,
+                    req.travelers
+                )
+            )
+
+            return_flight = None
+            return_seats = []
+            return_total = 0
+
+            # Calculate return flight pricing and validate return seats.
+            if req.return_flight_id:
+                return_travelers = [
+                    traveler.model_copy(
+                        update={"seat_no": traveler.return_seat_no}
+                    )
+                    for traveler in req.travelers
+                ]
+
+                return_flight, return_seats, return_total = (
+                    calculate_leg_total(
+                        conn,
+                        req.return_flight_id,
+                        return_travelers
+                    )
+                )
+
+                if return_flight["id"] == outbound_flight["id"]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid return flight"
+                    )
+
+                # Ensure the return flight departs after outbound arrival.
+                times = conn.execute(
+                    text("""
+                        SELECT
+                            (SELECT arrive_at
+                             FROM flight
+                             WHERE id = :outbound) AS outbound_arrival,
+
+                            (SELECT depart_at
+                             FROM flight
+                             WHERE id = :inbound) AS return_departure
+                    """),
+                    {
+                        "outbound": req.flight_id,
+                        "inbound": req.return_flight_id,
+                    },
+                ).mappings().first()
+
+                if times["return_departure"] <= times["outbound_arrival"]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Return flight must depart after the outbound flight arrives"
+                    )
+
+            # Calculate the complete booking total on the backend.
+            expected_total = outbound_total + return_total
+
+            # Stripe amounts are stored in cents.
+            if payment.amount_received != expected_total*100:
+                raise HTTPException(
+                    status_code=402,
+                    detail="Payment amount does not match the booking total"
+                )
+
+            # Create one itinerary for the complete purchase.
+            itinerary = conn.execute(
+                text("""
+                    INSERT INTO itinerary (
+                        passenger_id,
+                        payment_ref,
+                        total_cents
+                    )
+                    VALUES (
+                        :pid,
+                        :payment_ref,
+                        :total
+                    )
+                    RETURNING id
+                """),
+                {
+                    "pid": user_id,
+                    "payment_ref": payment_ref,
+                    "total": expected_total,
+                },
+            ).scalar_one()
+
+            def insert_leg(flight_id, seats):
+                for item in seats:
+                    traveler = item["traveler"]
+                    booking_ref = new_booking_ref()
+
+                    conn.execute(
+                        text("""
+                            INSERT INTO passenger_seat (
+                                booking_ref,
+                                passenger_id,
+                                flight_id,
+                                seat_id,
+                                traveler_name,
+                                base_fare_cents,
+                                taxes_cents,
+                                fees_cents,
+                                checked_bags,
+                                bag_fees_cents,
+                                total_cents,
+                                payment_ref,
+                                itinerary_id,
+                                status
+                            )
+                            VALUES (
+                                :ref, :pid, :fid, :sid, :name,
+                                :base, :tax, 0, :bags, :bag_fee,
+                                :total, :payment_ref, :itinerary_id,
+                                'confirmed'
+                            )
+                        """),
+                        {
+                            "ref": booking_ref,
+                            "pid": user_id,
+                            "fid": flight_id,
+                            "sid": item["seat_id"],
+                            "name": traveler.full_name.strip(),
+                            "base": item["fare"],
+                            "tax": item["tax"],
+                            "bags": traveler.checked_bags,
+                            "bag_fee": item["bag_fee"],
+                            "total": item["total"],
+                            "payment_ref": payment_ref,
+                            "itinerary_id": itinerary,
+                        },
+                    )
+
+                    created.append({
+                        "flight_id": flight_id,
+                        "booking_ref": booking_ref,
+                        "seat_no": item["seat_no"],
+                        "total_cents": item["total"],
+                    })
+
+            # Insert outbound bookings.
+            insert_leg(req.flight_id, outbound_seats)
+
+            # Insert return bookings if this is a round trip.
+            if req.return_flight_id:
+                insert_leg(req.return_flight_id, return_seats)
+
+    except IntegrityError:
+        raise HTTPException(
+            status_code=409,
+            detail="A selected seat was just taken. Please choose another seat."
+        )
+
+    return {
+        "message": "Booking confirmed",
+        "itinerary_id": itinerary,
+        "payment_ref": payment_ref,
+        "total_cents": expected_total,
+        "bookings": created,
+    }
 
 
 # ==============================================================
@@ -1070,41 +1393,106 @@ class CancelRequest(BaseModel):
 
 
 @app.post("/bookings/cancel")
-def cancel_bookings(req: CancelRequest, user_id: int = Depends(get_current_user_id)):
+def cancel_bookings(
+    req: CancelRequest,
+    user_id: int = Depends(get_current_user_id)
+):
     now = datetime.now(timezone.utc)
     ids = list(set(req.booking_ids))
 
     select_stmt = text("""
-        SELECT ps.id, ps.total_cents, ps.created_at, f.depart_at
+        SELECT
+            ps.id,
+            ps.booking_ref,
+            ps.total_cents,
+            ps.created_at,
+            ps.traveler_name,
+            p.email,
+            f.flight_no,
+            f.origin,
+            f.destination,
+            f.depart_at,
+            o.city AS origin_city,
+            d.city AS destination_city,
+            s.seat_no
         FROM passenger_seat ps
+        JOIN passenger p ON p.id = ps.passenger_id
         JOIN flight f ON f.id = ps.flight_id
-        WHERE ps.id IN :ids AND ps.passenger_id = :uid AND ps.status = 'confirmed'
+        JOIN airport o ON o.code = f.origin
+        JOIN airport d ON d.code = f.destination
+        JOIN seat s ON s.id = ps.seat_id
+        WHERE ps.id IN :ids
+          AND ps.passenger_id = :uid
+          AND ps.status = 'confirmed'
         FOR UPDATE OF ps
     """).bindparams(bindparam("ids", expanding=True))
 
     total_refund = 0
+    refund_emails = []
+
     with engine.begin() as conn:
-        rows = conn.execute(select_stmt, {"ids": ids, "uid": user_id}).mappings().all()
+        rows = conn.execute(
+            select_stmt,
+            {"ids": ids, "uid": user_id}
+        ).mappings().all()
+
         if len(rows) != len(ids):
-            raise HTTPException(status_code=404, detail="Booking not found or already cancelled")
+            raise HTTPException(
+                status_code=404,
+                detail="Booking not found or already cancelled"
+            )
 
         for r in rows:
             if r["depart_at"] <= now:
-                raise HTTPException(status_code=400, detail="This flight has already departed")
-            refund, _ = refund_policy(r["total_cents"], r["created_at"], r["depart_at"], now)
+                raise HTTPException(
+                    status_code=400,
+                    detail="This flight has already departed"
+                )
+
+            refund, _ = refund_policy(
+                r["total_cents"],
+                r["created_at"],
+                r["depart_at"],
+                now
+            )
+
             conn.execute(
                 text("""
                     UPDATE passenger_seat
-                    SET status = 'cancelled', cancelled_at = now(), refund_cents = :refund,
+                    SET status = 'cancelled',
+                        cancelled_at = now(),
+                        refund_cents = :refund,
                         cancel_reason = 'traveler'
                     WHERE id = :id
                 """),
-                {"refund": refund, "id": r["id"]},
+                {
+                    "refund": refund,
+                    "id": r["id"],
+                },
             )
+
             total_refund += refund
 
-    return {"message": "Cancelled", "cancelled": len(ids), "refund_cents": total_refund}
+            refund_emails.append({
+                "recipient_email": r["email"],
+                "passenger_name": r["traveler_name"],
+                "booking_ref": r["booking_ref"],
+                "flight_no": r["flight_no"],
+                "origin": f'{r["origin_city"]} ({r["origin"]})',
+                "destination": f'{r["destination_city"]} ({r["destination"]})',
+                "departure_time": str(r["depart_at"]),
+                "refund_cents": refund,
+                "cancellation_type": "Passenger cancellation",
+            })
 
+    # Transaction has committed before sending emails.
+    send_refund_emails_safely(refund_emails)
+
+    return {
+        "message": "Cancelled",
+        "cancelled": len(ids),
+        "refund_cents": total_refund,
+    }
 
 # ==============================================================
 # 9. STAFF TOOLS (verify password, cancel/create flight, passenger list)
@@ -1153,20 +1541,19 @@ class FlightCancellationRequest(BaseModel):
     password: str
 
 
+
 @app.post("/employees/flights/{flight_id}/cancel")
 def cancel_flight(
     flight_id: int,
     request: FlightCancellationRequest,
     staff_id: int = Depends(require_admin)   # AUTH-3: admins only
 ):
-    # Everything below runs in ONE transaction (engine.begin()): either the flight is
-    # cancelled AND all its bookings are refunded, or nothing changes at all.
     with engine.begin() as conn:
-        # FOR UPDATE locks the flight row, so no new booking can be made on this
-        # flight while we are cancelling it (POST /bookings locks the same row).
+        # Lock the flight so no new bookings can be made during cancellation.
         flight = conn.execute(
             text("""
-                SELECT id, status, depart_at <= now() AS departed
+                SELECT id, flight_no, origin, destination, depart_at,
+                       status, depart_at <= now() AS departed
                 FROM flight
                 WHERE id = :flight_id
                 FOR UPDATE
@@ -1186,14 +1573,13 @@ def cancel_flight(
                 detail="This flight is already cancelled."
             )
 
-        # A flight that has already flown can't be cancelled (it would refund everyone)
         if flight["departed"]:
             raise HTTPException(
                 status_code=400,
                 detail="This flight has already departed."
             )
 
-        # Retrieve the authenticated employee's password hash
+        # Verify the authenticated employee's password.
         employee = conn.execute(
             text("""
                 SELECT password_hash
@@ -1220,7 +1606,35 @@ def cancel_flight(
                 detail="Incorrect password."
             )
 
-        # Update the status without deleting the flight or its bookings
+        # NTF-1: Retrieve email addresses of passengers with confirmed bookings.
+                # Retrieve complete booking and passenger details before cancellation.
+        passengers = conn.execute(
+            text("""
+                SELECT
+                    ps.booking_ref,
+                    ps.total_cents,
+                    ps.traveler_name,
+                    p.email,
+                    f.flight_no,
+                    f.origin,
+                    f.destination,
+                    f.depart_at,
+                    o.city AS origin_city,
+                    d.city AS destination_city
+                FROM passenger_seat ps
+                JOIN passenger p ON p.id = ps.passenger_id
+                JOIN flight f ON f.id = ps.flight_id
+                JOIN airport o ON o.code = f.origin
+                JOIN airport d ON d.code = f.destination
+                WHERE ps.flight_id = :flight_id
+                  AND ps.status = 'confirmed'
+                  AND p.email IS NOT NULL
+                FOR UPDATE OF ps
+            """),
+            {"flight_id": flight_id}
+        ).mappings().all()
+
+        # Cancel the flight.
         conn.execute(
             text("""
                 UPDATE flight
@@ -1230,18 +1644,36 @@ def cancel_flight(
             {"flight_id": flight_id}
         )
 
-        # FLT-2: cancel every confirmed booking on the flight with a 100% refund.
-        # RETURNING gives back one row per refunded booking so we can report totals.
-        refunded = conn.execute(
-            text("""
-                UPDATE passenger_seat
-                SET status = 'cancelled', cancelled_at = now(),
-                    refund_cents = total_cents, cancel_reason = 'flight_cancelled'
-                WHERE flight_id = :flight_id AND status = 'confirmed'
-                RETURNING refund_cents
-            """),
-            {"flight_id": flight_id}
-        ).scalars().all()
+    # The database transaction has now committed successfully.
+    # Send one refund email per affected booking.
+    refund_emails = [
+        {
+            "recipient_email": r["email"],
+            "passenger_name": r["traveler_name"],
+            "booking_ref": r["booking_ref"],
+            "flight_no": r["flight_no"],
+            "origin": f'{r["origin_city"]} ({r["origin"]})',
+            "destination": f'{r["destination_city"]} ({r["destination"]})',
+            "departure_time": str(r["depart_at"]),
+            "refund_cents": r["total_cents"],
+            "cancellation_type": "Airline cancellation",
+        }
+        for r in passengers
+    ]
+
+    emails_failed = 0
+
+    for refund in refund_emails:
+        try:
+            send_refund_email(**refund)
+        except Exception as e:
+            emails_failed += 1
+            print(
+                f"Failed to send refund email to "
+                f"{refund['recipient_email']}: {e}"
+            )
+
+    emails_sent = len(refund_emails) - emails_failed
 
     return {
         "message": "Flight successfully cancelled.",
@@ -1249,8 +1681,74 @@ def cancel_flight(
         "status": "cancelled",
         "bookings_refunded": len(refunded),
         "total_refunded_cents": sum(refunded),
+        "emails_sent": emails_sent,
+        "emails_failed": emails_failed
     }
 
+
+def send_refund_email(
+    recipient_email: str,
+    passenger_name: str,
+    booking_ref: str,
+    flight_no: str,
+    origin: str,
+    destination: str,
+    departure_time: str,
+    refund_cents: int,
+    cancellation_type: str,
+):
+    smtp_email = os.getenv("SMTP_EMAIL")
+    smtp_password = os.getenv("SMTP_PASSWORD")
+
+    if not smtp_email or not smtp_password:
+        raise ValueError("SMTP email credentials are not configured.")
+
+    refund_amount = f"${refund_cents:.2f}"
+
+    message = EmailMessage()
+    message["Subject"] = f"Refund Confirmation - Flight {flight_no}"
+    message["From"] = f"Flight Reservation System <{smtp_email}>"
+    message["To"] = recipient_email
+
+    message.set_content(f"""
+Hello {passenger_name},
+
+Your flight booking has been cancelled successfully.
+
+Booking Details:
+Booking Reference: {booking_ref}
+Flight Number: {flight_no}
+Origin: {origin}
+Destination: {destination}
+Scheduled Departure: {departure_time}
+
+Refund Details:
+Refund Amount: {refund_amount}
+Cancellation Type: {cancellation_type}
+
+Your refund has been recorded in our reservation system.
+
+Thank you for using the Flight Reservation System.
+
+Flight Reservation System
+""")
+
+    with smtplib.SMTP("smtp.gmail.com", 587) as server:
+        server.starttls()
+        server.login(smtp_email, smtp_password)
+        server.send_message(message)
+
+
+def send_refund_emails_safely(refunds: list[dict]):
+    """Send emails without undoing cancellations if SMTP fails."""
+    for refund in refunds:
+        try:
+            send_refund_email(**refund)
+        except Exception as e:
+            print(
+                f"Failed to send refund email to "
+                f"{refund.get('recipient_email')}: {e}"
+            )
 
 def generate_flight_number(conn):
     while True:
@@ -1274,6 +1772,126 @@ class FlightCreate(BaseModel):
     destination: str = Field(min_length=3, max_length=3)
     depart_at: datetime
     duration_minutes: int = Field(gt=0, le=24 * 60)
+
+class FlightUpdate(BaseModel):
+    plane_id: int | None = None
+    depart_at: datetime | None = None
+    duration_minutes: int | None = Field(default=None, gt=0, le=1440)
+
+
+@app.put("/employees/flights/{flight_id}")
+def update_flight(
+    flight_id: int,
+    body: FlightUpdate,
+    staff_id: int = Depends(require_staff),
+):
+    if body.plane_id is None and body.depart_at is None and body.duration_minutes is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide a departure time, duration, or aircraft to update"
+        )
+
+    with engine.begin() as conn:
+        flight = conn.execute(
+            text("""
+                SELECT id, plane_id, origin, depart_at, arrive_at, status
+                FROM flight
+                WHERE id = :id
+                FOR UPDATE
+            """),
+            {"id": flight_id},
+        ).mappings().first()
+
+        if not flight:
+            raise HTTPException(status_code=404, detail="Flight not found")
+
+        if flight["status"] != "scheduled":
+            raise HTTPException(
+                status_code=400,
+                detail="Only scheduled flights can be edited"
+            )
+
+        if flight["depart_at"] <= datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=400,
+                detail="A flight that has already departed cannot be edited"
+            )
+
+        new_plane_id = body.plane_id or flight["plane_id"]
+
+        # Changing aircraft can invalidate existing seat assignments.
+        if new_plane_id != flight["plane_id"]:
+            confirmed = conn.execute(
+                text("""
+                    SELECT COUNT(*)
+                    FROM passenger_seat
+                    WHERE flight_id = :id
+                      AND status = 'confirmed'
+                """),
+                {"id": flight_id},
+            ).scalar_one()
+
+            if confirmed:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Aircraft cannot be changed while confirmed bookings exist"
+                )
+
+            plane_exists = conn.execute(
+                text("SELECT 1 FROM plane WHERE id = :id"),
+                {"id": new_plane_id},
+            ).first()
+
+            if not plane_exists:
+                raise HTTPException(status_code=400, detail="Aircraft does not exist")
+
+        duration = body.duration_minutes
+        if duration is None:
+            duration = int(
+                (flight["arrive_at"] - flight["depart_at"]).total_seconds() / 60
+            )
+
+        new_depart = body.depart_at or flight["depart_at"]
+
+        if new_depart.tzinfo is None:
+            timezone_name = conn.execute(
+                text("SELECT timezone FROM airport WHERE code = :origin"),
+                {"origin": flight["origin"]},
+            ).scalar_one()
+
+            new_depart = new_depart.replace(tzinfo=ZoneInfo(timezone_name))
+
+        if new_depart <= datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=400,
+                detail="Departure time must be in the future"
+            )
+
+        new_arrive = new_depart + timedelta(minutes=duration)
+
+        conn.execute(
+            text("""
+                UPDATE flight
+                SET plane_id = :plane_id,
+                    depart_at = :depart_at,
+                    arrive_at = :arrive_at
+                WHERE id = :id
+            """),
+            {
+                "plane_id": new_plane_id,
+                "depart_at": new_depart,
+                "arrive_at": new_arrive,
+                "id": flight_id,
+            },
+        )
+
+    return {
+        "message": "Flight updated successfully",
+        "flight_id": flight_id,
+        "plane_id": new_plane_id,
+        "depart_at": new_depart,
+        "arrive_at": new_arrive,
+    }
 
 
 @app.post("/flights", status_code=201)
