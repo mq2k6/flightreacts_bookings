@@ -23,6 +23,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import smtplib
 from email.message import EmailMessage
+import hashlib
 import stripe
 # ==============================================================
 # FILE LAYOUT
@@ -1392,19 +1393,24 @@ class CancelRequest(BaseModel):
     booking_ids: list[int] = Field(min_length=1, max_length=20)
 
 
+
 @app.post("/bookings/cancel")
 def cancel_bookings(
     req: CancelRequest,
     user_id: int = Depends(get_current_user_id)
 ):
     now = datetime.now(timezone.utc)
-    ids = list(set(req.booking_ids))
+    ids = sorted(set(req.booking_ids))
+
+    if not ids:
+        raise HTTPException(status_code=400, detail="No bookings selected")
 
     select_stmt = text("""
         SELECT
             ps.id,
             ps.booking_ref,
             ps.total_cents,
+            ps.payment_ref,
             ps.created_at,
             ps.traveler_name,
             p.email,
@@ -1429,6 +1435,9 @@ def cancel_bookings(
 
     total_refund = 0
     refund_emails = []
+    refund_items = []
+    stripe_refund_id = None
+    stripe_refund_status = None
 
     with engine.begin() as conn:
         rows = conn.execute(
@@ -1442,6 +1451,7 @@ def cancel_bookings(
                 detail="Booking not found or already cancelled"
             )
 
+        # Calculate all refunds before changing any booking records.
         for r in rows:
             if r["depart_at"] <= now:
                 raise HTTPException(
@@ -1456,6 +1466,52 @@ def cancel_bookings(
                 now
             )
 
+            refund_items.append((r, refund))
+            total_refund += refund*100
+
+        # All selected bookings must belong to the same payment
+        # if a combined Stripe refund is required.
+        if total_refund > 0:
+            payment_refs = {r["payment_ref"] for r in rows}
+
+            if len(payment_refs) != 1 or not next(iter(payment_refs)):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Selected bookings must belong to the same "
+                        "payment to be cancelled together. "
+                        "Please cancel bookings from separate payments individually."
+                    )
+                )
+
+            payment_ref = next(iter(payment_refs))
+
+            # Stable key prevents duplicate refunds if this request is retried.
+            key_data = f"{payment_ref}:{','.join(map(str, ids))}:{total_refund}"
+            idempotency_key = (
+                "booking-cancel-" +
+                hashlib.sha256(key_data.encode()).hexdigest()
+            )
+
+            try:
+                refund_response = stripe.Refund.create(
+                    payment_intent=payment_ref,
+                    amount=total_refund,
+                    reason="requested_by_customer",
+                    idempotency_key=idempotency_key
+                )
+
+                stripe_refund_id = refund_response.id
+                stripe_refund_status = refund_response.status
+
+            except stripe.StripeError:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Stripe could not process the refund. No bookings were cancelled."
+                )
+
+        # Only update the database after Stripe accepts the refund.
+        for r, refund in refund_items:
             conn.execute(
                 text("""
                     UPDATE passenger_seat
@@ -1470,8 +1526,6 @@ def cancel_bookings(
                     "id": r["id"],
                 },
             )
-
-            total_refund += refund
 
             refund_emails.append({
                 "recipient_email": r["email"],
@@ -1492,6 +1546,8 @@ def cancel_bookings(
         "message": "Cancelled",
         "cancelled": len(ids),
         "refund_cents": total_refund,
+        "stripe_refund_id": stripe_refund_id,
+        "stripe_refund_status": stripe_refund_status,
     }
 
 # ==============================================================
