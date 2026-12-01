@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { getUserId, getEmployeeId, getAdmin, isAdminEmployee } from "../utils/auth";
 
 type Tier = "premium" | "standard" | "economy";
@@ -81,6 +81,14 @@ function formatTime(iso: string, tz: string) {
 
 export default function Flight_Details() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
+
+  const returnFlightId = searchParams.get("return_flight_id");
+  const outboundFlightId = searchParams.get("outbound_flight_id");
+  const outboundSeatNumbers = searchParams.get("outbound_seats");
+
+  // True when this page is displaying the return flight.
+  const isReturnLeg = Boolean(outboundFlightId && outboundSeatNumbers !== null);
   const navigate = useNavigate();
   const userId = getUserId();
   const employeeId= getEmployeeId();
@@ -104,6 +112,10 @@ export default function Flight_Details() {
   const [planes, setPlanes] = useState<{ id: number; model: string }[]>([]);
   const [editError, setEditError] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+
+  useEffect(() => {
+    setSelectedSeatIds([]);
+  }, [id]);
 
   useEffect(() => {
   async function loadPlanes() {
@@ -330,10 +342,49 @@ const seatGroups = useMemo(() => {
   function handleContinue() {
   if (selectedSeats.length === 0) return;
 
-  const seatNumbers = selectedSeats.map((seat) => seat.seat_no).join(",");
+  const seatNumbers = selectedSeats
+    .map((seat) => seat.seat_no)
+    .join(",");
 
-  navigate(`/booking-site/${id}?seats=${encodeURIComponent(seatNumbers)}`);
-}
+  // STEP 1: Passenger is selecting outbound seats.
+  // Send them to the return flight's seat-selection page.
+  if (returnFlightId && !isReturnLeg) {
+    const params = new URLSearchParams({
+      outbound_flight_id: id!,
+      outbound_seats: seatNumbers,
+    });
+
+    navigate(`/flight-details/${returnFlightId}?${params.toString()}`);
+    return;
+  }
+
+    // STEP 2: Passenger is selecting return seats.
+    // Make sure the number of seats matches the outbound selection.
+    if (isReturnLeg) {
+      const outboundSeats = outboundSeatNumbers!.split(",");
+
+      if (outboundSeats.length !== selectedSeats.length) {
+        window.alert(
+          `You selected ${outboundSeats.length} outbound seat(s). Please select the same number of return seats.`
+        );
+        return;
+      }
+
+      const params = new URLSearchParams({
+        return_flight_id: id!,
+        seats: outboundSeatNumbers!,
+        return_seats: seatNumbers,
+      });
+
+      navigate(`/booking-site/${outboundFlightId}?${params.toString()}`);
+      return;
+    }
+
+    // STEP 3: Normal one-way booking.
+    navigate(
+      `/booking-site/${id}?seats=${encodeURIComponent(seatNumbers)}`
+    );
+  }
 
   function tierStats(tier: Tier) {
     const seats = flight!.seats.filter((s) => s.tier === tier);
@@ -578,7 +629,9 @@ async function handleConfirmCancellation(e: React.FormEvent<HTMLFormElement>) {
                     disabled={selectedSeats.length === 0}
                     className="cursor-pointer flex py-[7px] px-3.5 justify-center items-center rounded bg-[#5C339E] text-white font-inter text-[11px] font-bold hover:bg-[#48277D] disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    Continue to booking
+                    {returnFlightId && !isReturnLeg
+                      ? "Continue to return flight"
+                      : "Continue to booking"}
                   </button>
                 )}
 

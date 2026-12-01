@@ -29,8 +29,9 @@ interface FlightCardProps {
   type: "upcoming" | "search";
   onAction: (id: number) => void;
   onPassengerList: (id: number) => void;
+  onSelect?: () => void;
+  selectLabel?: string;
 }
-
 
 const formatDate = (iso?: string) =>
   iso
@@ -59,7 +60,14 @@ function lowestFare(fares?: Flight["fares_cents"]) {
 }
 
 
-export default function FlightCard({ flight, type, onAction, onPassengerList }: FlightCardProps) {
+export default function FlightCard({
+  flight,
+  type,
+  onAction,
+  onPassengerList,
+  onSelect,
+  selectLabel = "Select flight",
+}: FlightCardProps) {
   const [employeeId, setEmployeeId] = useState<number | null>(getEmployeeId());
 
   useEffect(() => {
@@ -114,6 +122,15 @@ if (seats.length > 0) {
       </div>
 
       <div className="flex items-center gap-2 ml-auto shrink-0">
+        {onSelect && (
+        <button
+          type="button"
+          onClick={onSelect}
+          className="cursor-pointer rounded-md bg-[#5C339E] px-4 py-2 text-white font-inter text-xs font-bold hover:bg-[#48277D]"
+        >
+          {selectLabel}
+        </button>
+      )}
       <button
         type="button"
         id="viewDetails"
