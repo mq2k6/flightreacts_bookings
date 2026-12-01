@@ -1599,11 +1599,16 @@ class FlightCancellationRequest(BaseModel):
 
 
 @app.post("/employees/flights/{flight_id}/cancel")
+
 def cancel_flight(
     flight_id: int,
     request: FlightCancellationRequest,
-    staff_id: int = Depends(require_admin)   # AUTH-3: admins only
+    staff_id: int = Depends(require_admin)
 ):
+    refund_emails = []
+    stripe_refunds = {}
+    total_refunded = 0
+
     with engine.begin() as conn:
         # Lock the flight so no new bookings can be made during cancellation.
         flight = conn.execute(
@@ -1662,13 +1667,14 @@ def cancel_flight(
                 detail="Incorrect password."
             )
 
-        # NTF-1: Retrieve email addresses of passengers with confirmed bookings.
-                # Retrieve complete booking and passenger details before cancellation.
+        # Retrieve all confirmed bookings on this flight.
         passengers = conn.execute(
             text("""
                 SELECT
+                    ps.id,
                     ps.booking_ref,
                     ps.total_cents,
+                    ps.payment_ref,
                     ps.traveler_name,
                     p.email,
                     f.flight_no,
@@ -1684,13 +1690,91 @@ def cancel_flight(
                 JOIN airport d ON d.code = f.destination
                 WHERE ps.flight_id = :flight_id
                   AND ps.status = 'confirmed'
-                  AND p.email IS NOT NULL
                 FOR UPDATE OF ps
             """),
             {"flight_id": flight_id}
         ).mappings().all()
 
-        # Cancel the flight.
+        # Group booking amounts by Stripe PaymentIntent.
+        # Multiple passengers can share one PaymentIntent.
+        refunds_by_payment = {}
+
+        for passenger in passengers:
+            payment_ref = passenger["payment_ref"]
+
+            if not payment_ref:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Booking {passenger['booking_ref']} "
+                        "does not have a Stripe payment reference."
+                    )
+                )
+
+            if payment_ref not in refunds_by_payment:
+                refunds_by_payment[payment_ref] = 0
+
+            refunds_by_payment[payment_ref] += passenger["total_cents"]
+
+        # Issue one full refund per PaymentIntent.
+        for payment_ref, refund_amount in refunds_by_payment.items():
+
+            if refund_amount <= 0:
+                continue
+
+            # Stable idempotency key prevents duplicate refunds
+            # if this operation is retried.
+            key_data = f"flight-cancel:{flight_id}:{payment_ref}"
+
+            idempotency_key = (
+                "flight-cancel-" +
+                hashlib.sha256(key_data.encode()).hexdigest()
+            )
+
+            try:
+                refund = stripe.Refund.create(
+                    payment_intent=payment_ref,
+                    amount=refund_amount*100,
+                    reason="requested_by_customer",
+                    metadata={
+                        "flight_id": str(flight_id),
+                        "cancellation_type": "airline"
+                    },
+                    idempotency_key=idempotency_key
+                )
+
+                stripe_refunds[payment_ref] = {
+                    "refund_id": refund.id,
+                    "status": refund.status,
+                    "amount_cents": refund_amount
+                }
+
+                total_refunded += refund_amount
+
+            except stripe.StripeError as e:
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        "Stripe could not process a refund. "
+                        f"Flight cancellation was not completed: {str(e)}"
+                    )
+                )
+
+        # Mark all affected bookings as cancelled.
+        for passenger in passengers:
+            conn.execute(
+                text("""
+                    UPDATE passenger_seat
+                    SET status = 'cancelled',
+                        cancelled_at = now(),
+                        refund_cents = total_cents,
+                        cancel_reason = 'flight_cancelled'
+                    WHERE id = :id
+                """),
+                {"id": passenger["id"]}
+            )
+
+        # Cancel the flight itself.
         conn.execute(
             text("""
                 UPDATE flight
@@ -1700,33 +1784,34 @@ def cancel_flight(
             {"flight_id": flight_id}
         )
 
-    # The database transaction has now committed successfully.
-    # Send one refund email per affected booking.
-    refund_emails = [
-        {
-            "recipient_email": r["email"],
-            "passenger_name": r["traveler_name"],
-            "booking_ref": r["booking_ref"],
-            "flight_no": r["flight_no"],
-            "origin": f'{r["origin_city"]} ({r["origin"]})',
-            "destination": f'{r["destination_city"]} ({r["destination"]})',
-            "departure_time": str(r["depart_at"]),
-            "refund_cents": r["total_cents"],
-            "cancellation_type": "Airline cancellation",
-        }
-        for r in passengers
-    ]
+        # Prepare refund emails.
+        refund_emails = [
+            {
+                "recipient_email": r["email"],
+                "passenger_name": r["traveler_name"],
+                "booking_ref": r["booking_ref"],
+                "flight_no": r["flight_no"],
+                "origin": f'{r["origin_city"]} ({r["origin"]})',
+                "destination": f'{r["destination_city"]} ({r["destination"]})',
+                "departure_time": str(r["depart_at"]),
+                "refund_cents": r["total_cents"],
+                "cancellation_type": "Airline cancellation",
+            }
+            for r in passengers
+            if r["email"]
+        ]
 
+    # Database transaction has committed.
     emails_failed = 0
 
-    for refund in refund_emails:
+    for email_data in refund_emails:
         try:
-            send_refund_email(**refund)
+            send_refund_email(**email_data)
         except Exception as e:
             emails_failed += 1
             print(
                 f"Failed to send refund email to "
-                f"{refund['recipient_email']}: {e}"
+                f"{email_data['recipient_email']}: {e}"
             )
 
     emails_sent = len(refund_emails) - emails_failed
@@ -1735,8 +1820,9 @@ def cancel_flight(
         "message": "Flight successfully cancelled.",
         "flight_id": flight_id,
         "status": "cancelled",
-        "bookings_refunded": len(refunded),
-        "total_refunded_cents": sum(refunded),
+        "bookings_refunded": len(passengers),
+        "total_refunded_cents": total_refunded,
+        "stripe_refunds": list(stripe_refunds.values()),
         "emails_sent": emails_sent,
         "emails_failed": emails_failed
     }
