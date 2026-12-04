@@ -1,48 +1,30 @@
-<div align="center">
+# FlightReacts Bookings
 
-# ✈️ FlightReacts Bookings
-
-**Search flights, book seats, pay with Stripe, and manage it all from one place.**
-
-![React](https://img.shields.io/badge/React_19-20232A?style=flat-square&logo=react&logoColor=61DAFB)
-![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-646CFF?style=flat-square&logo=vite&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL_16-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Stripe](https://img.shields.io/badge/Stripe-635BFF?style=flat-square&logo=stripe&logoColor=white)
-
-</div>
-
----
-
-## Contents
-
-- [Features](#features)
-- [Tech stack](#tech-stack)
-- [Project layout](#project-layout)
-- [Getting started](#getting-started)
-- [Running the tests](#running-the-tests)
-- [Adding screens from Figma](#adding-screens-from-figma)
+Search flights, book seats, pay with Stripe, and manage it all from one place.
 
 ## Features
 
-| For travelers | For staff |
-|---|---|
-| Sign up and log in | Separate employee login, with admin and staff roles |
-| Search one-way and round-trip flights with filters | Create, edit and cancel flights |
-| Book seats and pay by card through Stripe | Automatic full refunds and email notices when a flight is cancelled |
-| See and cancel bookings from the account page | Passenger list for every flight |
-| | Popular-route and frequent-city reports, exportable to Excel |
+For travelers:
+
+- Sign up and log in
+- Search one-way and round-trip flights with filters
+- Book seats and pay by card through Stripe
+- See and cancel bookings from the account page
+
+For staff:
+
+- Separate employee login, with admin and staff roles
+- Create, edit and cancel flights
+- Automatic full refunds and email notices when a flight is cancelled
+- Passenger list for every flight
+- Popular-route and frequent-city reports, exportable to Excel
 
 ## Tech stack
 
-| Layer | Technology | Where |
-|---|---|---|
-| Frontend | React + TypeScript + Tailwind CSS, built with Vite | `src/frontend/` |
-| Backend | FastAPI (Python) | `src/backend/main.py` |
-| Database | PostgreSQL | `sprint1_initial_schema.sql`, `db/` |
-| Payments | Stripe | backend + `Confirm_Booking.tsx` |
+- Frontend: React + TypeScript + Tailwind CSS, built with Vite (`src/frontend/`)
+- Backend: FastAPI (Python) (`src/backend/main.py`)
+- Database: PostgreSQL (`sprint1_initial_schema.sql`, `db/`)
+- Payments: Stripe (backend + `Confirm_Booking.tsx`)
 
 ## Project layout
 
@@ -66,12 +48,7 @@ flightreacts_bookings/
 
 ## Getting started
 
-### Prerequisites
-
-- **Python 3.13+**
-- **Node.js 20+**
-- **PostgreSQL 16** (local install, Docker, or a hosted database)
-- A **Stripe** account in test mode, for the API keys
+You need Python 3.13+, Node.js 20+, PostgreSQL 16 (local, Docker or hosted) and a Stripe account in test mode.
 
 ### 1. Install dependencies
 
@@ -89,23 +66,21 @@ psql -d flightreacts -f db/migrations/sprint2_migration.sql
 psql -d flightreacts -f db/migrations/sprint3_migration.sql
 ```
 
-> [!TIP]
-> Migrations are re-runnable, so running one twice is harmless.
+Migrations are re-runnable, so running one twice is harmless.
 
-### 3. Load test data *(optional)*
+### 3. Load test data (optional)
 
 ```bash
 psql -d flightreacts -f db/seed/seed_test_data.sql
 ```
 
-Every test account ends in `@example.com` and uses the password `TestPass123!`.
-To reseed, run `db/seed/cleanup_test_data.sql` first.
+Every test account ends in `@example.com` and uses the password `TestPass123!`. To reseed, run `db/seed/cleanup_test_data.sql` first.
 
 ### 4. Configure environment variables
 
-Both `.env` files are git-ignored. **Never commit them.**
+Both `.env` files are git-ignored. Never commit them.
 
-**`src/backend/.env`**
+`src/backend/.env`:
 
 ```ini
 DATABASE_URL=postgresql+psycopg://user:password@localhost:5432/flightreacts
@@ -117,11 +92,9 @@ SMTP_EMAIL=you@gmail.com
 SMTP_PASSWORD=your-app-password
 ```
 
-> [!IMPORTANT]
-> Keep the `postgresql+psycopg://` prefix on `DATABASE_URL`. The backend won't start without
-> `DATABASE_URL`, `JWT_SECRET` and `STRIPE_SECRET_KEY`.
+Keep the `postgresql+psycopg://` prefix on `DATABASE_URL`. The backend won't start without `DATABASE_URL`, `JWT_SECRET` and `STRIPE_SECRET_KEY`.
 
-**`src/.env`**
+`src/.env`:
 
 ```ini
 VITE_STRIPE_PUBLISHABLE_KEY=pk_test_...
@@ -143,15 +116,13 @@ cd src
 npm run dev
 ```
 
-> [!NOTE]
-> On Windows, `test.bat` opens both in separate windows. It expects a virtual environment at `.venv/`.
+On Windows, `test.bat` opens both in separate windows. It expects a virtual environment at `.venv/`.
 
-Open **http://localhost:5173** in your browser. The backend only accepts requests from that address.
+Open http://localhost:5173 in your browser. The backend only accepts requests from that address.
 
 ## Running the tests
 
-The `tests/` folder holds `pytest` acceptance tests that call the running backend, one test per user story.
-They create and delete real data, so **always run them against a local test database, never the team database.**
+The `tests/` folder holds `pytest` acceptance tests that call the running backend, one test per user story. They create and delete real data, so always run them against a local test database, never the team database.
 
 See [`tests/README.md`](tests/README.md) for the full walkthrough.
 
@@ -159,7 +130,7 @@ See [`tests/README.md`](tests/README.md) for the full walkthrough.
 
 Screens exported with Figroot need some cleanup before they fit in:
 
-1. **Add the file** to `src/frontend/pages/` (a full screen) or `src/frontend/components/` (a reusable piece), e.g. `SearchFlights.tsx`.
-2. **Fix the name** if it starts with a number: `1LogInSignUp` → `LogInSignUp`.
-3. **Remove the Next.js-only setup** Figroot suggests (`next/font`, `tailwind.config.ts`). The `font-inter` class already works here.
-4. **Wire it up.** Turn placeholder text into real `<input>`s, make buttons and links do something, and add a route in `src/frontend/App.tsx`.
+1. Add the file to `src/frontend/pages/` (a full screen) or `src/frontend/components/` (a reusable piece), e.g. `SearchFlights.tsx`.
+2. Fix the name if it starts with a number: `1LogInSignUp` → `LogInSignUp`.
+3. Remove the Next.js-only setup Figroot suggests (`next/font`, `tailwind.config.ts`). The `font-inter` class already works here.
+4. Wire it up. Turn placeholder text into real `<input>`s, make buttons and links do something, and add a route in `src/frontend/App.tsx`.
