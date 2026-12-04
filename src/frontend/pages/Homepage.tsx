@@ -52,6 +52,11 @@ export default function HomePage() {
   const [loadingUpcoming, setLoadingUpcoming] = useState(true);
   const [loadingSearch, setLoadingSearch] = useState(false);
   const [error, setError] = useState("");
+  const [returnDate, setReturnDate] = useState("");
+  const [tripType, setTripType] = useState<"one-way" | "round-trip">("one-way");
+  const [returnResults, setReturnResults] = useState<Flight[]>([]);
+  const [selectedOutbound, setSelectedOutbound] = useState<Flight | null>(null);
+  const [selectedReturn, setSelectedReturn] = useState<Flight | null>(null);
   // UI-2: whether the last search used any filter, so an empty result can say why
   const [searchWasFiltered, setSearchWasFiltered] = useState(false);
 
@@ -127,132 +132,186 @@ useEffect(() => {
   }
 }, [employeeId]);
 
-  async function handleSearch(e: FormEvent<HTMLFormElement>) {
-  e.preventDefault();
 
+const handleSearch = async () => {
+  setSelectedOutbound(null);
+  setSelectedReturn(null);
   const token = localStorage.getItem("token");
 
   if (!token) {
     navigate("/login");
+    return;
+  }
+
+  if (tripType === "round-trip" && returnDate <= departureDate) {
+    setError("Return date must be after the departure date.");
+    setsearchSubmitted(true);
     return;
   }
 
   setsearchSubmitted(true);
-  setSearchWasFiltered(
-    maxPrice !== "" ||
-      (departureTime !== "" && departureTime !== "Any") ||
-      seatTier !== "Any"
-  );
   setLoadingSearch(true);
   setError("");
   setSearchResults([]);
+  setReturnResults([]);
 
   try {
     const params = new URLSearchParams({
-      from: from,
-      to: to,
+      from: from.trim().toUpperCase(),
+      to: to.trim().toUpperCase(),
       departure_date: departureDate,
-      max_price: maxPrice,
-      departure_time: departureTime,
-      direct_only: String(directOnly),
-      seat_tier: seatTier,
     });
 
-    const response = await fetch(
-      `http://localhost:8000/flights/search?${params.toString()}`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      }
-    );
+    let url: string;
 
-    if (!response.ok) {
-      throw new Error("Failed to search flights");
+    if (tripType === "round-trip") {
+      params.set("return_date", returnDate);
+
+      url = `http://localhost:8000/flights/round-trip-search?${params.toString()}`;
+      setSearchWasFiltered(false);
+    } else {
+      params.set("max_price", maxPrice);
+      params.set("departure_time", departureTime);
+      params.set("seat_tier", seatTier);
+      params.set("direct_only", String(directOnly));
+
+      url = `http://localhost:8000/flights/search?${params.toString()}`;
+
+      setSearchWasFiltered(
+        maxPrice !== "" ||
+        (departureTime !== "" && departureTime !== "Any") ||
+        seatTier !== "Any" ||
+        !directOnly
+      );
     }
 
-    const data = await response.json();
-    setSearchResults(data);
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
 
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.detail || "Failed to search flights");
+    }
+
+    if (tripType === "round-trip") {
+      setSearchResults(data.outbound ?? []);
+      setReturnResults(data.return ?? []);
+    } else {
+      setSearchResults(data);
+      setReturnResults([]);
+    }
   } catch (error) {
-    console.error("Error searching flights:", error);
-    setError("Unable to search flights. Please try again.");
+    console.error("Flight search error:", error);
+
+    setError(
+      error instanceof Error
+        ? error.message
+        : "Failed to search flights"
+    );
   } finally {
     setLoadingSearch(false);
   }
-}
+};
 
-  function handleLogout() {
-  localStorage.removeItem("token");
-  localStorage.removeItem("passenger");
-  localStorage.removeItem("employee");
-  localStorage.setItem("admin", "false");
-  console.log(getEmployeeId())
-  navigate("/login");
-}
-function handleAccount(id: string) {
-  navigate(`/account/${id}`);
-}
-function handleViewDetails(id: number) {
-  navigate(`/flight-details/${id}`);
-}
-function handlePassengerList(id: number) {
-  navigate(`/passenger-list/${id}`);
-}
-async function handleAddFlight() {
-  const token = localStorage.getItem("token");
 
-  if (!token) {
+    function handleLogout() {
+    localStorage.removeItem("token");
+    localStorage.removeItem("passenger");
+    localStorage.removeItem("employee");
+    localStorage.setItem("admin", "false");
+    console.log(getEmployeeId())
     navigate("/login");
+  }
+  function handleAccount(id: string) {
+    navigate(`/account/${id}`);
+  }
+  function handleViewDetails(id: number) {
+    navigate(`/flight-details/${id}`);
+  }
+  function handlePassengerList(id: number) {
+    navigate(`/passenger-list/${id}`);
+  }
+  async function handleAddFlight() {
+    const token = localStorage.getItem("token");
+
+    if (!token) {
+      navigate("/login");
+      return;
+    }
+
+    try {
+      const response = await fetch("http://localhost:8000/flights", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          plane_id: Number(planeId),
+          origin: from.trim().toUpperCase(),
+          destination: to.trim().toUpperCase(),
+          depart_at: `${departureDate}T${adminDepartureTime}`,
+          duration_minutes: Number(hours)*60 + Number(minutes),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Failed to add flight");
+      }
+
+      alert(`Flight ${data.flight.flight_no} successfully added!`);
+
+      // Clear the form
+      setFrom("");
+      setTo("");
+      setDepartureDate("");
+      setAdminDepartureTime("");
+      setHours("");
+      setMinutes("");
+      setPlaneId("");
+
+    } catch (error) {
+      console.error("Error adding flight:", error);
+      alert(error instanceof Error ? error.message : "Unable to add flight.");
+    }
+  }
+
+function handleSubmit(e: FormEvent<HTMLFormElement>) {
+  e.preventDefault();
+
+  if (admin) {
+    handleAddFlight();
+  } else {
+    handleSearch();
+  }
+}
+
+function handleSelectOutbound(flight: Flight) {
+  setSelectedOutbound(flight);
+  setSelectedReturn(null);
+}
+
+function handleSelectReturn(flight: Flight) {
+  setSelectedReturn(flight);
+}
+
+function handleContinueRoundTrip() {
+  if (
+    selectedOutbound?.id === undefined ||
+    selectedReturn?.id === undefined
+  ) {
     return;
   }
 
-  try {
-    const response = await fetch("http://localhost:8000/flights", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        plane_id: Number(planeId),
-        origin: from.trim().toUpperCase(),
-        destination: to.trim().toUpperCase(),
-        depart_at: `${departureDate}T${adminDepartureTime}`,
-        duration_minutes: Number(hours)*60 + Number(minutes),
-      }),
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.detail || "Failed to add flight");
-    }
-
-    alert(`Flight ${data.flight.flight_no} successfully added!`);
-
-    // Clear the form
-    setFrom("");
-    setTo("");
-    setDepartureDate("");
-    setAdminDepartureTime("");
-    setHours("");
-    setMinutes("");
-    setPlaneId("");
-
-  } catch (error) {
-    console.error("Error adding flight:", error);
-    alert(error instanceof Error ? error.message : "Unable to add flight.");
-  }
-}
-
-function handleSubmit(e: FormEvent<HTMLFormElement>) {
-  if (admin) {
-    e.preventDefault();
-    handleAddFlight();
-  } else {
-    handleSearch(e);
-  }
+  navigate(
+    `/flight-details/${selectedOutbound.id}?return_flight_id=${selectedReturn.id}`
+  );
 }
 
 
@@ -282,7 +341,7 @@ function handleSubmit(e: FormEvent<HTMLFormElement>) {
             </button>
 
             {/* REP-2 / REP-3: Reports page, admins only (AUTH-3) */}
-            {employeeId!=null && isAdminEmployee() && <button
+            {employeeId!=null && admin==true && isAdminEmployee() && <button
             type="button"
             onClick={() => navigate("/reports")}
             className="hover:text-[#5C339E]"
@@ -298,7 +357,7 @@ function handleSubmit(e: FormEvent<HTMLFormElement>) {
             }}
             className="hover:text-[#5C339E]"
             >
-            Admin Mode
+            Employee View
             </button>}
 
             {employeeId!=null && admin==true && <button
@@ -309,7 +368,7 @@ function handleSubmit(e: FormEvent<HTMLFormElement>) {
             }}
             className="hover:text-[#5C339E]"
             >
-            Exit Admin Mode
+            Exit Employee View
             </button>}
 
             <button
@@ -372,6 +431,9 @@ function handleSubmit(e: FormEvent<HTMLFormElement>) {
           </label>
 
         </div>
+
+        
+
         {/* Second Row - Admin Fields */}
           {admin && (
             <div className="flex flex-wrap items-end gap-2 w-full">
@@ -508,7 +570,41 @@ function handleSubmit(e: FormEvent<HTMLFormElement>) {
 
               </select>
             </label>
+            <label className="flex items-center gap-1 py-[5px] px-2.5 rounded-xl border border-[#D1C7EB] bg-white text-[#2E2E2E] font-inter text-[10px]">
+              Trip type
+              <select
+                value={tripType}
+                onChange={(e) => {
+                  const value = e.target.value as "one-way" | "round-trip";
+                  setTripType(value);
 
+                  if (value === "one-way") {
+                    setReturnDate("");
+                    setReturnResults([]);
+                    setSelectedOutbound(null);
+                    setSelectedReturn(null);
+                  }
+                }}
+                className="outline-none bg-transparent"
+              >
+                <option value="one-way">One way</option>
+                <option value="round-trip">Round trip</option>
+              </select>
+            </label>
+
+            {tripType === "round-trip" && (
+            <label className="flex items-center gap-1 py-[5px] px-2.5 rounded-xl border border-[#D1C7EB] bg-white text-[#2E2E2E] font-inter text-[10px]">
+                Return date
+                <input
+                  type="date"
+                  required
+                  min={departureDate}
+                  value={returnDate}
+                  onChange={(e) => setReturnDate(e.target.value)}
+                  className="outline-none bg-transparent"
+                />
+              </label>
+            )}
           </div>}
 
           {/* Search Button */}
@@ -564,12 +660,17 @@ function handleSubmit(e: FormEvent<HTMLFormElement>) {
           <div className="flex flex-col items-start gap-2.5 w-full">
 
             <h2 className="text-[#2E2E2E] font-inter text-xs font-bold">
-              Available flights
+              {tripType === "round-trip"
+                ? "Round-trip flight results"
+                : "Available flights"}
             </h2>
 
             <button
               type="button"
-              onClick={() => setsearchSubmitted(false)}
+              onClick={() => {
+                setsearchSubmitted(false);
+                setError("");
+              }}
               className="text-[#804DD9] font-inter text-[10px] font-bold hover:underline"
             >
               ← Back to upcoming flights
@@ -580,30 +681,122 @@ function handleSubmit(e: FormEvent<HTMLFormElement>) {
                 Searching for flights...
               </p>
             ) : error ? (
-              <p className="text-[#737373] font-inter text-[10px]">
+              <p className="text-red-500 font-inter text-[10px]">
                 {error}
               </p>
-            ) : searchResults.length > 0 ? (
-              searchResults.map((flight) => (
-                <FlightCard
-                  key={flight.id}
-                  flight={flight}
-                  type="search"
-                  onAction={() => {if (flight.id!=undefined) {
-                    handleViewDetails(flight.id)}
-                  }}
-                  onPassengerList={() =>{if (flight.id!=undefined) {
-                    handlePassengerList(flight.id)}}}
-                />
-              ))
             ) : (
-              <p className="text-[#737373] font-inter text-[10px]">
-                {searchWasFiltered
-                  ? "No flights match your filters."
-                  : "No flights found matching your search."}
-              </p>
-            )}
+              <>
+                {/* Outbound Flights */}
+                <div className="flex flex-col items-start gap-2.5 w-full">
 
+                  <h3 className="text-[#2E2E2E] font-inter text-xs font-bold">
+                    {tripType === "round-trip"
+                      ? "Outbound flights"
+                      : "Available flights"}
+                  </h3>
+
+                  {searchResults.length > 0 ? (
+                    searchResults.map((flight) => (
+                    <FlightCard
+                      key={flight.id}
+                      flight={flight}
+                      type="search"
+                      onAction={() => {
+                        if (flight.id !== undefined) {
+                          handleViewDetails(flight.id);
+                        }
+                      }}
+                      onPassengerList={() => {
+                        if (flight.id !== undefined) {
+                          handlePassengerList(flight.id);
+                        }
+                      }}
+                      onSelect={
+                        tripType === "round-trip"
+                          ? () => handleSelectOutbound(flight)
+                          : undefined
+                      }
+                      selectLabel={
+                        selectedOutbound?.id === flight.id
+                          ? "Selected"
+                          : "Select outbound"
+                      }
+                    />
+                  ))
+                  ) : (
+                    <p className="text-[#737373] font-inter text-[10px]">
+                      No outbound flights found.
+                    </p>
+                  )}
+                </div>
+
+                {/* Return Flights */}
+                {tripType === "round-trip" && (
+                  <div className="flex flex-col items-start gap-2.5 w-full mt-3">
+
+                    <h3 className="text-[#2E2E2E] font-inter text-xs font-bold">
+                      Return flights
+                    </h3>
+
+                    {returnResults.length > 0 ? (
+                      returnResults.map((flight) => (
+                      <FlightCard
+                        key={flight.id}
+                        flight={flight}
+                        type="search"
+                        onAction={() => {
+                          if (flight.id !== undefined) {
+                            handleViewDetails(flight.id);
+                          }
+                        }}
+                        onPassengerList={() => {
+                          if (flight.id !== undefined) {
+                            handlePassengerList(flight.id);
+                          }
+                        }}
+                        onSelect={() => handleSelectReturn(flight)}
+                        selectLabel={
+                          selectedReturn?.id === flight.id
+                            ? "Selected"
+                            : "Select return"
+                        }
+                      />
+                    ))
+                    ) : (
+                      <p className="text-[#737373] font-inter text-[10px]">
+                        No return flights found.
+                      </p>
+                    )}
+                  </div>
+                )}
+                {selectedOutbound && selectedReturn && (
+                <div className="flex flex-col gap-2 w-full mt-3 rounded-lg border border-[#D1C7EB] bg-[#F2EDFC] p-3">
+
+                  <p className="text-[#2E2E2E] font-inter text-xs font-bold">
+                    Your selected flights
+                  </p>
+
+                  <p className="text-[#737373] font-inter text-[10px]">
+                    Outbound: {selectedOutbound.flight_no} ·{" "}
+                    {selectedOutbound.from_code} → {selectedOutbound.to_code}
+                  </p>
+
+                  <p className="text-[#737373] font-inter text-[10px]">
+                    Return: {selectedReturn.flight_no} ·{" "}
+                    {selectedReturn.from_code} → {selectedReturn.to_code}
+                  </p>
+
+                  <button
+                    type="button"
+                    onClick={handleContinueRoundTrip}
+                    className="cursor-pointer flex py-[7px] px-3.5 justify-center items-center rounded bg-[#5C339E] text-white font-inter text-[11px] font-bold hover:bg-[#48277D]"
+                  >
+                    Continue to seat selection
+                  </button>
+                </div>
+              )}
+              </>
+            )}
           </div>
         )}
       </div>

@@ -14,6 +14,7 @@ export interface Flight {
   to_code: string;
   depart_at: string;
   arrive_at: string;
+  flight_status: string;
   // upcoming only
   seat_no?: string;
   tier?: string;
@@ -28,8 +29,9 @@ interface FlightCardProps {
   type: "upcoming" | "search";
   onAction: (id: number) => void;
   onPassengerList: (id: number) => void;
+  onSelect?: () => void;
+  selectLabel?: string;
 }
-
 
 const formatDate = (iso?: string) =>
   iso
@@ -58,7 +60,14 @@ function lowestFare(fares?: Flight["fares_cents"]) {
 }
 
 
-export default function FlightCard({ flight, type, onAction, onPassengerList }: FlightCardProps) {
+export default function FlightCard({
+  flight,
+  type,
+  onAction,
+  onPassengerList,
+  onSelect,
+  selectLabel = "Select flight",
+}: FlightCardProps) {
   const [employeeId, setEmployeeId] = useState<number | null>(getEmployeeId());
 
   useEffect(() => {
@@ -93,11 +102,13 @@ if (seats.length > 0) {
 
   if (type === "search") {
     const fare = lowestFare(flight.fares_cents);
-    if (fare !== null) details.push(`From $${(fare / 100).toFixed(2)}`);
+    if (fare !== null) details.push(`From $${(fare ).toFixed(2)}`);
   }
 
   const flightId = flight.flight_id ?? flight.id;
-
+  if (type === "upcoming" && flight.flight_status?.toLowerCase() === "cancelled") {
+    return null;
+}
   return (
     <div className="flex items-center justify-between gap-3 w-full rounded-lg border border-[#D1C7EB] bg-white px-4 py-3">
       <div className="flex flex-col gap-1 min-w-0">
@@ -111,6 +122,15 @@ if (seats.length > 0) {
       </div>
 
       <div className="flex items-center gap-2 ml-auto shrink-0">
+        {onSelect && (
+        <button
+          type="button"
+          onClick={onSelect}
+          className="cursor-pointer rounded-md bg-[#5C339E] px-4 py-2 text-white font-inter text-xs font-bold hover:bg-[#48277D]"
+        >
+          {selectLabel}
+        </button>
+      )}
       <button
         type="button"
         id="viewDetails"

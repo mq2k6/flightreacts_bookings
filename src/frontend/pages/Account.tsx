@@ -61,11 +61,11 @@ interface FlightGroup {
 }
 
 const money = (cents: number) =>
-  cents % 100 === 0 ? `$${cents / 100}` : `$${(cents / 100).toFixed(2)}`;
+  cents % 100 === 0 ? `$${cents }` : `$${(cents ).toFixed(2)}`;
 
 // Always two decimals, e.g. "$1,234.50"
 const dollars = (cents: number) =>
-  `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  `$${(cents ).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
